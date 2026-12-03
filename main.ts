@@ -1,11 +1,12 @@
 // Nonogram solver: damped belief propagation (sum-product over each line's automaton) whose row and column messages
 // seed difference-map (divide-and-concur) threads at several snapshot points. The hot loops are s.c, compiled to
 // s.wasm. Once the BP run ends, a resumable BP-guided depth-first search with exact line propagation takes a share
-// (DFSR) of each puzzle's work, time-sliced against the DM threads. All puzzles share one deterministic work budget, handed out round-robin in quanta, so cheap puzzles finish
-// first and the rest goes to the hard ones; an unsolved puzzle still gets a full grid.
+// (DFSR) of each puzzle's work, time-sliced against the DM threads and restarted after DRS, 2 DRS, 4 DRS, ... work.
+// All puzzles share one deterministic work budget, handed out round-robin in quanta, so cheap puzzles finish first
+// and the rest goes to the hard ones; an unsolved puzzle still gets a full grid.
 const fs = require('fs');
 const E = {};
-const BUDGET = +(E.BUDGET || 3.5e9);     // total work (counted inner-loop ops, ~1.13 ns each on this Mac)
+const BUDGET = +(E.BUDGET || 4.2e9);     // total work (counted inner-loop ops, ~1.05 ns each on this Mac)
 const QUANT = +(E.QUANT || 2e6);         // work units per puzzle per round
 const SNAP = (E.SNAP || '100,300').split(',').map(Number);
 const BD = +(E.BD || 0.5), BETA = +(E.BETA || 0.8), DMK = +(E.DMK || 10);
@@ -50,7 +51,8 @@ const Ps = ids.map(id => {
 
 const CHAINS = (E.CHAINS || '0.5:100,300').split('|').map(c => { const [bd, sn] = c.split(':'); return { bd: parseFloat(bd), seed: +(bd.split('r')[1] || 0), snaps: sn.split(',').map(Number) }; });
 const INITK = +(E.INITK || 1), RND = +(E.RND || 0);
-const DFSR = +(E.DFSR ?? 0.75), DSL = +(E.DSL || 1e6), DFSCAP = +(E.DFSCAP || 1e12), DRS = +(E.DRS || 0);
+const DFSR = +(E.DFSR ?? 0.75), DSL = +(E.DSL || 1e6), DFSCAP = +(E.DFSCAP || 1e12), DRS = +(E.DRS || 4e8);
+const DSW = +(E.DSW || 1e15), DFSR2 = +(E.DFSR2 || DFSR), WDFS = +(E.WDFS || 1.3);  // a search op costs ~1.3 others
 function setup(P) {
   P.chains = CHAINS.map(c => {
     const mr = alloc(8 * P.N), mc = alloc(8 * P.N), a = F64(mr, P.N), b = F64(mc, P.N);
@@ -89,11 +91,12 @@ function run(P, q) {
         P.burst = INITK;
         if (c.it == c.snaps[c.snaps.length - 1]) { P.ci++; if (P.ci == P.chains.length) P.th.push(...P.rnd); }
       }
-    } else if (DFSR && !P.dfsDone && P.wDfs * (1 - DFSR) <= P.wDm * DFSR) {
+    } else if (DFSR && !P.dfsDone && (P.wDfs < DSW ? P.wDfs * (1 - DFSR) <= P.wDm * DFSR
+        : (P.dm0 ??= P.wDm, (P.wDfs - DSW) * (1 - DFSR2) <= (P.wDm - P.dm0) * DFSR2))) {
       if (!P.ds) { P.dg = alloc(P.N + P.L); P.ds = alloc(4 * (4 + 4 * P.N)); I32(P.ds, 4 + 4 * P.N).fill(0); }
       const c = P.chains[P.chains.length - 1];
-      const r = wasm.dfs_run(P.linesPtr, P.W, P.H, P.dg, P.dg + P.N, c.mr, c.mc, P.ds, Math.min(DSL, end - work));
-      const o = wasm.ops_take();
+      const r = wasm.dfs_run(P.linesPtr, P.W, P.H, P.dg, P.dg + P.N, c.mr, c.mc, P.ds, Math.min(DSL, (end - work) / WDFS));
+      const o = WDFS * wasm.ops_take();
       work += o; P.wDfs += o;
       if (r == 1) P.sol = Float64Array.from(new Int8Array(mem.buffer, P.dg, P.N));
       if (r == 0 || P.wDfs >= DFSCAP) P.dfsDone = 1;
