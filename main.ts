@@ -1,6 +1,7 @@
 // Nonogram solver: damped belief propagation (sum-product over each line's automaton) whose row and column messages
 // seed difference-map (divide-and-concur) threads at several snapshot points. The hot loops are s.c, compiled to
-// s.wasm. All puzzles share one deterministic work budget, handed out round-robin in quanta, so cheap puzzles finish
+// s.wasm. Once the BP run ends, a resumable BP-guided depth-first search with exact line propagation takes a share
+// (DFSR) of each puzzle's work, time-sliced against the DM threads. All puzzles share one deterministic work budget, handed out round-robin in quanta, so cheap puzzles finish
 // first and the rest goes to the hard ones; an unsolved puzzle still gets a full grid.
 const fs = require('fs');
 const E = {};
@@ -47,11 +48,19 @@ const Ps = ids.map(id => {
   return { id, W, H, N, L, linesPtr, pp, bpCost: bpCost * WBP, dmCost: dmCost * WDM, bpIt: 0, th: [], cur: 0, sol: null };
 });
 
-const CHAINS = (E.CHAINS || '0.5:100,300').split('|').map(c => { const [bd, sn] = c.split(':'); return { bd: +bd, snaps: sn.split(',').map(Number) }; });
+const CHAINS = (E.CHAINS || '0.5:100,300').split('|').map(c => { const [bd, sn] = c.split(':'); return { bd: parseFloat(bd), seed: +(bd.split('r')[1] || 0), snaps: sn.split(',').map(Number) }; });
 const INITK = +(E.INITK || 1), RND = +(E.RND || 0);
+const DFSR = +(E.DFSR ?? 0.75), DSL = +(E.DSL || 1e6), DFSCAP = +(E.DFSCAP || 1e12), DRS = +(E.DRS || 0);
 function setup(P) {
-  P.chains = CHAINS.map(c => { const mr = alloc(8 * P.N), mc = alloc(8 * P.N); F64(mr, P.N).fill(0.5); F64(mc, P.N).fill(0.5); return { ...c, mr, mc, it: 0 }; });
-  P.ci = 0; P.burst = 0; P.rnd = [];
+  P.chains = CHAINS.map(c => {
+    const mr = alloc(8 * P.N), mc = alloc(8 * P.N), a = F64(mr, P.N), b = F64(mc, P.N);
+    for (let i = 0; i < P.N; i++) {
+      a[i] = c.seed ? 0.1 + 0.8 * (((Math.sin((i + c.seed * 7919) * 12.9898) * 43758.5453) % 1 + 1) % 1) : 0.5;
+      b[i] = c.seed ? 0.1 + 0.8 * (((Math.sin((i + c.seed * 7919 + 5e5) * 12.9898) * 43758.5453) % 1 + 1) % 1) : 0.5;
+    }
+    return { ...c, mr, mc, it: 0 };
+  });
+  P.ci = 0; P.burst = 0; P.rnd = []; P.wDfs = 0; P.wDm = 0; P.rlen = DRS; P.rcap = DRS;
   for (let k = 0; k < RND; k++) {
     const x = alloc(16 * P.N), v = F64(x, 2 * P.N);
     for (let i = 0; i < 2 * P.N; i++) v[i] = ((Math.sin((i + k * 7919 + 1) * 12.9898) * 43758.5453) % 1 + 1) % 1;
@@ -80,10 +89,20 @@ function run(P, q) {
         P.burst = INITK;
         if (c.it == c.snaps[c.snaps.length - 1]) { P.ci++; if (P.ci == P.chains.length) P.th.push(...P.rnd); }
       }
+    } else if (DFSR && !P.dfsDone && P.wDfs * (1 - DFSR) <= P.wDm * DFSR) {
+      if (!P.ds) { P.dg = alloc(P.N + P.L); P.ds = alloc(4 * (4 + 4 * P.N)); I32(P.ds, 4 + 4 * P.N).fill(0); }
+      const c = P.chains[P.chains.length - 1];
+      const r = wasm.dfs_run(P.linesPtr, P.W, P.H, P.dg, P.dg + P.N, c.mr, c.mc, P.ds, Math.min(DSL, end - work));
+      const o = wasm.ops_take();
+      work += o; P.wDfs += o;
+      if (r == 1) P.sol = Float64Array.from(new Int8Array(mem.buffer, P.dg, P.N));
+      if (r == 0 || P.wDfs >= DFSCAP) P.dfsDone = 1;
+      if (DRS && P.wDfs >= P.rcap) { I32(P.ds, 4).fill(0); P.rcap = P.wDfs + (P.rlen *= 2); }
     } else {
-      const x = P.th[P.cur];
+      const x = P.th[P.cur], w0 = work;
       for (let k = 0; k < DMK && !P.sol; k++) dmIter(P, x);
       P.cur = (P.cur + 1) % P.th.length;
+      P.wDm += work - w0;
     }
   }
 }
